@@ -2,6 +2,14 @@
 // Returns the same list as /api/search, plus a non-refundable price per unit.
 //   amount        = flexible price (straight from Bentral search, unchanged)
 //   nonref_amount = non-refundable price for the whole stay, or null if not bookable
+//   lowest_amount = the lower of the two (what the website shows)
+//
+// How the non-refundable price is calculated:
+// Bentral has prices per number of guests (e.g. 2, 3, 4 persons), and it does not
+// always use the tier that matches the guest count. So we first find WHICH tier
+// reproduces Bentral's own flexible price exactly, then use that same tier for the
+// non-refundable price. If no tier reproduces the flexible price, we don't guess:
+// nonref_amount is null and the website shows the flexible price.
 
 const PROPERTY_ID = "5f6a41324d415f4e";
 
@@ -11,6 +19,7 @@ const ALLOWED_ORIGINS = [
 ];
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const TOLERANCE = 0.1; // euros
 
 // All nights of the stay (check-out day not included)
 function nightsBetween(from, to) {
@@ -32,50 +41,93 @@ function daysUntil(dateStr) {
   return Math.round((target - today) / 86400000);
 }
 
-// Price for the number of guests (if fewer guests than the smallest tier, use smallest tier)
-function priceForPersons(prices, persons) {
-  const tiers = prices
-    .map(p => ({ persons: Number(p.persons), amount: Number(p.amount) }))
-    .sort((a, b) => a.persons - b.persons);
-  const tier = tiers.find(t => t.persons >= persons);
-  return tier ? tier.amount : null;
+function findRate(day, policy) {
+  return (day.rates || []).find(r => r.policy === policy) || null;
 }
 
-// Total non-refundable price for the stay, or null if it can't be booked
-function nonrefTotal(availability, nights, persons) {
+// Price for one night for a given tier, with the website adjustment (e.g. -10%)
+function nightPrice(rate, tierPersons) {
+  const p = (rate.prices || []).find(x => Number(x.persons) === tierPersons);
+  if (!p) return null;
+  let price = Number(p.amount);
+  if (isNaN(price)) return null;
+  const adj = rate.channel_adjustment && rate.channel_adjustment.web;
+  if (adj) {
+    if (adj.unit !== "percent") return null; // unknown type: don't guess
+    price = price * (1 + Number(adj.amount) / 100);
+  }
+  return price;
+}
+
+// Total for the stay for one policy and one tier, or null if a night is missing
+function stayTotal(days, policy, tierPersons) {
+  let total = 0;
+  for (const day of days) {
+    const rate = findRate(day, policy);
+    if (!rate) return null;
+    const price = nightPrice(rate, tierPersons);
+    if (price === null) return null;
+    total += price;
+  }
+  return total;
+}
+
+// Apply the promotion Bentral applied to the flexible price (e.g. last minute -18%)
+// Returns null when the promotion type is unknown.
+function applyDiscount(total, discount) {
+  const d = discount || {};
+  if (!d.percentage && !d.amount) return total;
+  const pct = Number(d.percentage);
+  if (d.percentage && !isNaN(pct)) return total * (1 - pct / 100);
+  return null;
+}
+
+// Non-refundable total, or null if it can't be booked or can't be calculated safely
+function nonrefTotal(availability, nights, unit) {
   if (!Array.isArray(availability) || nights.length === 0) return null;
 
-  let total = 0;
-
-  for (let i = 0; i < nights.length; i++) {
-    const day = availability.find(a => a.date === nights[i]);
+  // Collect the nights of the stay
+  const days = [];
+  for (const night of nights) {
+    const day = availability.find(a => a.date === night);
     if (!day || day.status !== "avail") return null;
+    days.push(day);
+  }
 
-    const rate = (day.rates || []).find(r => r.policy === "nonref");
+  // Non-refundable must be open, sold on the website, and its rules met
+  for (let i = 0; i < days.length; i++) {
+    const rate = findRate(days[i], "nonref");
     if (!rate || rate.closed) return null;
     if (!(rate.channels || []).includes("web")) return null;
-
-    // Rules checked on the arrival night
     if (i === 0) {
       if (rate.closeOnArrival) return null;
       if (nights.length < Number(rate.minLengthStay || 0)) return null;
       if (daysUntil(nights[0]) < Number(rate.minAdvance || 0)) return null;
     }
-
-    let price = priceForPersons(rate.prices || [], persons);
-    if (price === null || isNaN(price)) return null;
-
-    // Website discount (e.g. -10%)
-    const adj = rate.channel_adjustment && rate.channel_adjustment.web;
-    if (adj) {
-      if (adj.unit !== "percent") return null; // unknown type: don't guess a price
-      price = price * (1 + Number(adj.amount) / 100);
-    }
-
-    total += price;
   }
 
-  return total.toFixed(2);
+  // Find the guest tier that reproduces Bentral's flexible price
+  const flexible = Number(unit.amount);
+  const firstStd = findRate(days[0], "std");
+  if (!firstStd || isNaN(flexible)) return null;
+  const tiers = (firstStd.prices || []).map(p => Number(p.persons));
+
+  for (const tier of tiers) {
+    const stdTotal = stayTotal(days, "std", tier);
+    if (stdTotal === null) continue;
+    const stdFinal = applyDiscount(stdTotal, unit.discount);
+    if (stdFinal === null) return null;
+
+    if (Math.abs(stdFinal - flexible) <= TOLERANCE) {
+      const nrTotal = stayTotal(days, "nonref", tier);
+      if (nrTotal === null) return null;
+      const nrFinal = applyDiscount(nrTotal, unit.discount);
+      return nrFinal === null ? null : nrFinal.toFixed(2);
+    }
+  }
+
+  // No tier matches Bentral's flexible price: don't guess
+  return null;
 }
 
 export default async function handler(req, res) {
@@ -128,28 +180,14 @@ export default async function handler(req, res) {
             const r = await fetch(url, { headers });
             if (r.ok) {
               const detail = await r.json();
-              nonref_amount = nonrefTotal(detail.availability, nights, persons);
+              nonref_amount = nonrefTotal(detail.availability, nights, unit);
             }
           } catch (e) {
             // If details fail, just show the flexible price
           }
         }
 
-        // Apply the same promotion Bentral applied to the flexible price
-        // (e.g. "last_minute" -18%). Percentage promotions only; for any other
-        // type we can't be sure, so we hide the non-refundable price.
-        const disc = unit.discount || {};
-        if (nonref_amount !== null && (disc.percentage || disc.amount)) {
-          const pct = Number(disc.percentage);
-          if (disc.percentage && !isNaN(pct)) {
-            nonref_amount = (Number(nonref_amount) * (1 - pct / 100)).toFixed(2);
-          } else {
-            nonref_amount = null;
-          }
-        }
-
-        // Lowest price to show on the listing:
-        // non-refundable if it exists and is cheaper, otherwise flexible
+        // Lowest price to show on the listing
         const flexible = Number(unit.amount);
         const nonref = nonref_amount !== null ? Number(nonref_amount) : null;
         const useNonref = nonref !== null && nonref < flexible;
